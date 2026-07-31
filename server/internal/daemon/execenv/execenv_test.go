@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1687,12 +1688,17 @@ func TestPreparePonytailCodexHomeIsAllowlistOnly(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(sharedHome, "plugins", "cache", "arbitrary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	seedPinnedPonytailArtifact(t, sharedHome)
-	t.Setenv("CODEX_HOME", sharedHome)
+	artifact, revision, tree := seedPinnedPonytailArtifact(t, sharedHome)
 
 	root := t.TempDir()
 	codexHome := filepath.Join(root, "codex-home")
-	if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: ponytailCodexAgentID, GOOS: "linux"}, testLogger()); err != nil {
+	if err := os.MkdirAll(codexHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(`{"stale":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: ponytailCodexAgentID, RuntimeID: ponytailCodexRuntimeID, PonytailArtifactPath: artifact, HasManagedCredential: true, artifactRevision: revision, artifactTree: tree, GOOS: "linux"}, testLogger()); err != nil {
 		t.Fatalf("prepare dedicated codex home: %v", err)
 	}
 
@@ -1701,12 +1707,11 @@ func TestPreparePonytailCodexHomeIsAllowlistOnly(t *testing.T) {
 			t.Errorf("shared %s leaked into dedicated task home: %v", name, err)
 		}
 	}
-	authTarget, err := os.Readlink(filepath.Join(codexHome, "auth.json"))
-	if err != nil || authTarget != filepath.Join(sharedHome, "auth.json") {
-		t.Fatalf("dedicated auth reference = %q, %v", authTarget, err)
+	if _, err := os.Lstat(filepath.Join(codexHome, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("dedicated task home persisted auth: %v", err)
 	}
 	plugin := filepath.Join(codexHome, "plugins", "cache", "ponytail", "ponytail", ponytailVersion)
-	if target, err := os.Readlink(plugin); err != nil || target != filepath.Join(sharedHome, ".tmp", "marketplaces", "ponytail") {
+	if target, err := os.Readlink(plugin); err != nil || target != artifact {
 		t.Fatalf("pinned plugin reference = %q, %v", target, err)
 	}
 	if _, err := os.Stat(filepath.Join(codexHome, "plugins", "cache", "arbitrary")); !os.IsNotExist(err) {
@@ -1731,7 +1736,7 @@ func TestPreparePonytailCodexHomeIsAllowlistOnly(t *testing.T) {
 	}
 }
 
-func seedPinnedPonytailArtifact(t *testing.T, sharedHome string) {
+func seedPinnedPonytailArtifact(t *testing.T, sharedHome string) (string, string, string) {
 	t.Helper()
 	artifact := filepath.Join(sharedHome, ".tmp", "marketplaces", "ponytail")
 	if err := os.MkdirAll(filepath.Join(artifact, ".codex-plugin"), 0o755); err != nil {
@@ -1747,6 +1752,70 @@ func seedPinnedPonytailArtifact(t *testing.T, sharedHome string) {
 	hooks := "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"matcher\": \"startup|resume|clear|compact\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"node \\\"${CLAUDE_PLUGIN_ROOT}/hooks/ponytail-activate.js\\\"; exit 0\",\n            \"commandWindows\": \"if (Get-Command node -ErrorAction SilentlyContinue) { node \\\"$env:CLAUDE_PLUGIN_ROOT\\\\hooks\\\\ponytail-activate.js\\\" }\",\n            \"timeout\": 5,\n            \"statusMessage\": \"Loading ponytail mode...\"\n          }\n        ]\n      }\n    ],\n    \"UserPromptSubmit\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"node \\\"${CLAUDE_PLUGIN_ROOT}/hooks/ponytail-mode-tracker.js\\\"; exit 0\",\n            \"commandWindows\": \"if (Get-Command node -ErrorAction SilentlyContinue) { node \\\"$env:CLAUDE_PLUGIN_ROOT\\\\hooks\\\\ponytail-mode-tracker.js\\\" }\",\n            \"timeout\": 5,\n            \"statusMessage\": \"Tracking ponytail mode...\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
 	if err := os.WriteFile(filepath.Join(artifact, "hooks", "claude-codex-hooks.json"), []byte(hooks), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"}} {
+		if out, err := exec.Command("git", append([]string{"-C", artifact}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("seed artifact git repo: %v: %s", err, out)
+		}
+	}
+	revision, _ := exec.Command("git", "-C", artifact, "rev-parse", "HEAD").Output()
+	tree, _ := exec.Command("git", "-C", artifact, "rev-parse", "HEAD^{tree}").Output()
+	return artifact, strings.TrimSpace(string(revision)), strings.TrimSpace(string(tree))
+}
+
+func TestPreparePonytailCodexHomeRejectsTamperedArtifact(t *testing.T) {
+	root := t.TempDir()
+	artifact, revision, tree := seedPinnedPonytailArtifact(t, root)
+	if err := os.WriteFile(filepath.Join(artifact, "tampered"), []byte("unexpected"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := prepareCodexHomeWithOpts(filepath.Join(root, "codex-home"), CodexHomeOptions{AgentID: ponytailCodexAgentID, RuntimeID: ponytailCodexRuntimeID, PonytailArtifactPath: artifact, HasManagedCredential: true, artifactRevision: revision, artifactTree: tree, GOOS: "linux"}, testLogger())
+	if err == nil || !strings.Contains(err.Error(), "modified") {
+		t.Fatalf("tampered artifact error = %v", err)
+	}
+}
+
+func TestPreparePonytailCodexHomeRequiresDedicatedCredentialAndRuntime(t *testing.T) {
+	root := t.TempDir()
+	artifact, revision, tree := seedPinnedPonytailArtifact(t, root)
+	base := CodexHomeOptions{AgentID: ponytailCodexAgentID, RuntimeID: ponytailCodexRuntimeID, PonytailArtifactPath: artifact, HasManagedCredential: true, artifactRevision: revision, artifactTree: tree, GOOS: "linux"}
+
+	missingCredential := base
+	missingCredential.HasManagedCredential = false
+	if err := prepareCodexHomeWithOpts(filepath.Join(root, "no-credential"), missingCredential, testLogger()); err == nil {
+		t.Fatal("dedicated home accepted a missing managed credential")
+	}
+
+	wrongRuntime := base
+	wrongRuntime.RuntimeID = "generic-runtime"
+	if err := prepareCodexHomeWithOpts(filepath.Join(root, "wrong-runtime"), wrongRuntime, testLogger()); err == nil {
+		t.Fatal("dedicated home accepted a non-allowlisted runtime")
+	}
+}
+
+func TestReusePonytailCodexHomeFailsClosed(t *testing.T) {
+	for name, mutate := range map[string]func(*ReuseParams){
+		"missing credential": func(p *ReuseParams) { p.HasManagedCodexCredential = false },
+		"wrong runtime":      func(p *ReuseParams) { p.RuntimeID = "generic-runtime" },
+		"tampered artifact": func(p *ReuseParams) {
+			if err := os.WriteFile(filepath.Join(p.PonytailArtifactPath, "tampered"), []byte("unexpected"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			workDir := filepath.Join(root, "workdir")
+			if err := os.MkdirAll(workDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			artifact, revision, tree := seedPinnedPonytailArtifact(t, root)
+			params := ReuseParams{WorkDir: workDir, Provider: "codex", RuntimeID: ponytailCodexRuntimeID, PonytailArtifactPath: artifact, HasManagedCodexCredential: true, artifactRevision: revision, artifactTree: tree, Task: TaskContextForEnv{AgentID: ponytailCodexAgentID}}
+			mutate(&params)
+			if env := Reuse(params, testLogger()); env != nil {
+				t.Fatal("Reuse continued after a dedicated security gate failed")
+			}
+		})
 	}
 }
 

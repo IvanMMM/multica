@@ -32,13 +32,18 @@ type ProjectResourceForEnv struct {
 
 // PrepareParams holds all inputs needed to set up an execution environment.
 type PrepareParams struct {
-	WorkspacesRoot string // base path for all envs (e.g., ~/multica_workspaces)
-	WorkspaceID    string // workspace UUID — tasks are grouped under this
-	TaskID         string // task UUID — used for directory name
-	AgentName      string // for git branch naming only
-	Provider       string // agent provider (determines runtime config and skill injection paths)
-	CodexVersion   string // detected Codex CLI version (only used when Provider == "codex")
-	OpenclawBin    string // resolved openclaw CLI path (only used when Provider == "openclaw"); empty = look up on PATH
+	WorkspacesRoot            string // base path for all envs (e.g., ~/multica_workspaces)
+	WorkspaceID               string // workspace UUID — tasks are grouped under this
+	TaskID                    string // task UUID — used for directory name
+	AgentName                 string // for git branch naming only
+	Provider                  string // agent provider (determines runtime config and skill injection paths)
+	CodexVersion              string // detected Codex CLI version (only used when Provider == "codex")
+	RuntimeID                 string
+	PonytailArtifactPath      string
+	HasManagedCodexCredential bool
+	artifactRevision          string // tests only
+	artifactTree              string // tests only
+	OpenclawBin               string // resolved openclaw CLI path (only used when Provider == "openclaw"); empty = look up on PATH
 	// McpConfig is the agent's saved `mcp_config` JSON, forwarded to the
 	// provider-specific config preparer when that provider materialises MCP
 	// via a per-task config file. Only OpenClaw consumes it here today; other
@@ -215,7 +220,7 @@ func Prepare(params PrepareParams, logger *slog.Logger) (*Environment, error) {
 	// For Codex, set up a per-task CODEX_HOME seeded from ~/.codex/ with skills.
 	if params.Provider == "codex" {
 		codexHome := filepath.Join(envRoot, "codex-home")
-		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: params.Task.AgentID, CodexVersion: params.CodexVersion}, logger); err != nil {
+		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: params.Task.AgentID, RuntimeID: params.RuntimeID, PonytailArtifactPath: params.PonytailArtifactPath, HasManagedCredential: params.HasManagedCodexCredential, artifactRevision: params.artifactRevision, artifactTree: params.artifactTree, CodexVersion: params.CodexVersion}, logger); err != nil {
 			return nil, fmt.Errorf("execenv: prepare codex-home: %w", err)
 		}
 		if err := hydrateCodexSkills(codexHome, params.Task.AgentSkills, logger); err != nil {
@@ -250,10 +255,15 @@ func Prepare(params PrepareParams, logger *slog.Logger) (*Environment, error) {
 // the per-provider knobs (CodexVersion, OpenclawBin) so callers can pass
 // the same resolved binary path on both first-run and reuse paths.
 type ReuseParams struct {
-	WorkDir      string
-	Provider     string
-	CodexVersion string // only used when Provider == "codex"
-	OpenclawBin  string // only used when Provider == "openclaw"; empty = PATH lookup
+	WorkDir                   string
+	Provider                  string
+	CodexVersion              string // only used when Provider == "codex"
+	RuntimeID                 string
+	PonytailArtifactPath      string
+	HasManagedCodexCredential bool
+	artifactRevision          string // tests only
+	artifactTree              string // tests only
+	OpenclawBin               string // only used when Provider == "openclaw"; empty = PATH lookup
 	// McpConfig is the agent's saved `mcp_config` JSON. Reused on reuse so a
 	// freshly-saved managed set re-materialises into the wrapper before the
 	// task starts — without this a stale wrapper from a prior run would keep
@@ -320,12 +330,12 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 	// config (especially sandbox/network access) is up to date.
 	if params.Provider == "codex" {
 		codexHome := filepath.Join(env.RootDir, "codex-home")
-		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: params.Task.AgentID, CodexVersion: params.CodexVersion}, logger); err != nil {
-			logger.Warn("execenv: refresh codex-home failed", "error", err)
+		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: params.Task.AgentID, RuntimeID: params.RuntimeID, PonytailArtifactPath: params.PonytailArtifactPath, HasManagedCredential: params.HasManagedCodexCredential, artifactRevision: params.artifactRevision, artifactTree: params.artifactTree, CodexVersion: params.CodexVersion}, logger); err != nil {
+			return nil
 		} else {
 			env.CodexHome = codexHome
 			if err := hydrateCodexSkills(codexHome, params.Task.AgentSkills, logger); err != nil {
-				logger.Warn("execenv: refresh codex skills failed", "error", err)
+				return nil
 			}
 		}
 	}

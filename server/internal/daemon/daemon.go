@@ -2544,31 +2544,41 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// loses the envRoot association the GC loop needs, and re-running
 	// Prepare against a stable user path is cheap (no clone, no copy).
 	var agentMcpConfig json.RawMessage
+	var ponytailArtifactPath string
+	var hasManagedCodexCredential bool
 	if task.Agent != nil {
 		agentMcpConfig = task.Agent.McpConfig
+		ponytailArtifactPath = task.Agent.CustomEnv["PONYTAIL_CODEX_ARTIFACT_PATH"]
+		hasManagedCodexCredential = task.Agent.CustomEnv["OPENAI_API_KEY"] != ""
 	}
 	if task.PriorWorkDir != "" && localAssignment == nil {
 		env = execenv.Reuse(execenv.ReuseParams{
-			WorkDir:      task.PriorWorkDir,
-			Provider:     provider,
-			CodexVersion: codexVersion,
-			OpenclawBin:  openclawBin,
-			McpConfig:    agentMcpConfig,
-			Task:         taskCtx,
+			WorkDir:                   task.PriorWorkDir,
+			Provider:                  provider,
+			CodexVersion:              codexVersion,
+			RuntimeID:                 task.RuntimeID,
+			PonytailArtifactPath:      ponytailArtifactPath,
+			HasManagedCodexCredential: hasManagedCodexCredential,
+			OpenclawBin:               openclawBin,
+			McpConfig:                 agentMcpConfig,
+			Task:                      taskCtx,
 		}, d.logger)
 	}
 	if env == nil {
 		var err error
 		prepParams := execenv.PrepareParams{
-			WorkspacesRoot: d.cfg.WorkspacesRoot,
-			WorkspaceID:    task.WorkspaceID,
-			TaskID:         task.ID,
-			AgentName:      agentName,
-			Provider:       provider,
-			CodexVersion:   codexVersion,
-			OpenclawBin:    openclawBin,
-			McpConfig:      agentMcpConfig,
-			Task:           taskCtx,
+			WorkspacesRoot:            d.cfg.WorkspacesRoot,
+			WorkspaceID:               task.WorkspaceID,
+			TaskID:                    task.ID,
+			AgentName:                 agentName,
+			Provider:                  provider,
+			CodexVersion:              codexVersion,
+			RuntimeID:                 task.RuntimeID,
+			PonytailArtifactPath:      ponytailArtifactPath,
+			HasManagedCodexCredential: hasManagedCodexCredential,
+			OpenclawBin:               openclawBin,
+			McpConfig:                 agentMcpConfig,
+			Task:                      taskCtx,
 		}
 		if localAssignment != nil {
 			prepParams.LocalWorkDir = localAssignment.AbsPath

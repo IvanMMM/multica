@@ -8,15 +8,18 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
 
 const (
-	ponytailCodexAgentID = "e5cc7768-1b56-4f7d-8957-1d0da79f1a6a"
-	ponytailRevision     = "17e277387deab5faddf417a3f554e1db4e5d08ec"
-	ponytailVersion      = "4.8.2"
-	ponytailHooksSHA256  = "9931e8e8d76ec4ca1d249358ef91c798b0987e2a11176587d43bfde21cb7cf92"
+	ponytailCodexAgentID   = "e5cc7768-1b56-4f7d-8957-1d0da79f1a6a"
+	ponytailCodexRuntimeID = "4b12a5cb-5fc4-45df-9a19-dedabd599e18"
+	ponytailRevision       = "17e277387deab5faddf417a3f554e1db4e5d08ec"
+	ponytailTree           = "7f0d6858e152ec7e7d980c0e567cb485cb1d4350"
+	ponytailVersion        = "4.8.2"
+	ponytailHooksSHA256    = "9931e8e8d76ec4ca1d249358ef91c798b0987e2a11176587d43bfde21cb7cf92"
 )
 
 // Directories to symlink from the shared ~/.codex/ into the per-task CODEX_HOME.
@@ -43,7 +46,12 @@ var codexCopiedFiles = []string{
 // CodexHomeOptions carries optional inputs for prepareCodexHomeWithOpts that
 // affect the generated per-task config.toml.
 type CodexHomeOptions struct {
-	AgentID string
+	AgentID              string
+	RuntimeID            string
+	PonytailArtifactPath string
+	HasManagedCredential bool
+	artifactRevision     string // tests only; production always uses the pinned default
+	artifactTree         string // tests only; production always uses the pinned default
 	// CodexVersion is the detected Codex CLI version (e.g. "0.121.0"). Empty
 	// means unknown; on macOS, unknown is treated as "probably broken" so the
 	// daemon falls back to danger-full-access for network access. See
@@ -70,7 +78,10 @@ func prepareCodexHome(codexHome string, logger *slog.Logger) error {
 func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *slog.Logger) error {
 	sharedHome := resolveSharedCodexHome()
 	if opts.AgentID == ponytailCodexAgentID {
-		return preparePonytailCodexHome(codexHome, sharedHome, opts, logger)
+		if opts.RuntimeID != ponytailCodexRuntimeID {
+			return fmt.Errorf("dedicated ponytail agent requires its allowlisted runtime")
+		}
+		return preparePonytailCodexHome(codexHome, opts, logger)
 	}
 
 	if err := os.MkdirAll(codexHome, 0o755); err != nil {
@@ -154,28 +165,32 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 // preparePonytailCodexHome is the allowlist-only PoC path for the dedicated
 // Ponytail Builder. It deliberately does not seed shared sessions, config,
 // history, state, or arbitrary plugin cache entries into the task home.
-func preparePonytailCodexHome(codexHome, sharedHome string, opts CodexHomeOptions, logger *slog.Logger) error {
+func preparePonytailCodexHome(codexHome string, opts CodexHomeOptions, logger *slog.Logger) error {
+	if !opts.HasManagedCredential {
+		return fmt.Errorf("dedicated codex managed credential unavailable")
+	}
+	if opts.PonytailArtifactPath == "" || !filepath.IsAbs(opts.PonytailArtifactPath) {
+		return fmt.Errorf("dedicated ponytail artifact path must be explicit and absolute")
+	}
+	// Rebuild the dedicated home on every Prepare/Reuse so residue from an
+	// older generic or failed run (especially auth/state/cache) cannot survive.
+	if err := os.RemoveAll(codexHome); err != nil {
+		return fmt.Errorf("clear dedicated codex-home: %w", err)
+	}
 	if err := os.MkdirAll(codexHome, 0o755); err != nil {
 		return fmt.Errorf("create codex-home dir: %w", err)
 	}
-
-	// Auth remains inside the dedicated managed credential boundary and is
-	// referenced, never copied into source control or a durable task artifact.
-	authSource := filepath.Join(sharedHome, "auth.json")
-	if _, err := os.Stat(authSource); err != nil {
-		return fmt.Errorf("dedicated codex auth unavailable: %w", err)
-	}
-	if err := ensureSymlink(authSource, filepath.Join(codexHome, "auth.json")); err != nil {
-		return fmt.Errorf("link dedicated codex auth: %w", err)
-	}
-	logCodexAuthState(filepath.Join(codexHome, "auth.json"), logger)
 
 	pluginsDir := filepath.Join(codexHome, "plugins")
 	if err := os.RemoveAll(pluginsDir); err != nil {
 		return fmt.Errorf("clear task plugin registry: %w", err)
 	}
-	artifact := filepath.Join(sharedHome, ".tmp", "marketplaces", "ponytail")
-	if err := validatePonytailArtifact(artifact); err != nil {
+	artifact := opts.PonytailArtifactPath
+	revision, tree := opts.artifactRevision, opts.artifactTree
+	if revision == "" {
+		revision, tree = ponytailRevision, ponytailTree
+	}
+	if err := validatePonytailArtifact(artifact, revision, tree); err != nil {
 		return err
 	}
 	plugin := filepath.Join(pluginsDir, "cache", "ponytail", "ponytail", ponytailVersion)
@@ -215,7 +230,19 @@ func preparePonytailCodexHome(codexHome, sharedHome string, opts CodexHomeOption
 	return ensureCodexMemoryConfig(configPath, logger)
 }
 
-func validatePonytailArtifact(artifact string) error {
+func validatePonytailArtifact(artifact, revision, treeHash string) error {
+	head, err := exec.Command("git", "-C", artifact, "rev-parse", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(head)) != revision {
+		return fmt.Errorf("pinned ponytail revision mismatch")
+	}
+	tree, err := exec.Command("git", "-C", artifact, "rev-parse", "HEAD^{tree}").Output()
+	if err != nil || strings.TrimSpace(string(tree)) != treeHash {
+		return fmt.Errorf("pinned ponytail tree mismatch")
+	}
+	status, err := exec.Command("git", "-C", artifact, "status", "--porcelain", "--untracked-files=all").Output()
+	if err != nil || len(status) != 0 {
+		return fmt.Errorf("pinned ponytail artifact is modified")
+	}
 	manifest, err := os.ReadFile(filepath.Join(artifact, ".codex-plugin", "plugin.json"))
 	if err != nil {
 		return fmt.Errorf("read pinned ponytail manifest: %w", err)

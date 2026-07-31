@@ -1674,6 +1674,82 @@ func TestPrepareCodexHomeSeedsFromShared(t *testing.T) {
 	}
 }
 
+func TestPreparePonytailCodexHomeIsAllowlistOnly(t *testing.T) {
+	sharedHome := t.TempDir()
+	for _, name := range []string{"sessions", "history", "state", "cache"} {
+		if err := os.MkdirAll(filepath.Join(sharedHome, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sharedHome, "auth.json"), []byte(`{"token":"managed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sharedHome, "plugins", "cache", "arbitrary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedPinnedPonytailArtifact(t, sharedHome)
+	t.Setenv("CODEX_HOME", sharedHome)
+
+	root := t.TempDir()
+	codexHome := filepath.Join(root, "codex-home")
+	if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{AgentID: ponytailCodexAgentID, GOOS: "linux"}, testLogger()); err != nil {
+		t.Fatalf("prepare dedicated codex home: %v", err)
+	}
+
+	for _, name := range []string{"sessions", "history", "state", "cache", "config.json", "instructions.md"} {
+		if _, err := os.Lstat(filepath.Join(codexHome, name)); !os.IsNotExist(err) {
+			t.Errorf("shared %s leaked into dedicated task home: %v", name, err)
+		}
+	}
+	authTarget, err := os.Readlink(filepath.Join(codexHome, "auth.json"))
+	if err != nil || authTarget != filepath.Join(sharedHome, "auth.json") {
+		t.Fatalf("dedicated auth reference = %q, %v", authTarget, err)
+	}
+	plugin := filepath.Join(codexHome, "plugins", "cache", "ponytail", "ponytail", ponytailVersion)
+	if target, err := os.Readlink(plugin); err != nil || target != filepath.Join(sharedHome, ".tmp", "marketplaces", "ponytail") {
+		t.Fatalf("pinned plugin reference = %q, %v", target, err)
+	}
+	if _, err := os.Stat(filepath.Join(codexHome, "plugins", "cache", "arbitrary")); !os.IsNotExist(err) {
+		t.Fatalf("arbitrary plugin leaked: %v", err)
+	}
+	config, err := os.ReadFile(filepath.Join(codexHome, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{ponytailRevision, `[plugins."ponytail@ponytail"]`, multicaManagedBeginMarker, multicaMultiAgentBeginMarker, multicaMemoryFeatureBeginMarker} {
+		if !strings.Contains(string(config), want) {
+			t.Errorf("dedicated config missing %q", want)
+		}
+	}
+
+	env := &Environment{RootDir: root, WorkDir: filepath.Join(root, "workdir"), logger: testLogger()}
+	if err := env.Cleanup(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("task teardown preserved dedicated home: %v", err)
+	}
+}
+
+func seedPinnedPonytailArtifact(t *testing.T, sharedHome string) {
+	t.Helper()
+	artifact := filepath.Join(sharedHome, ".tmp", "marketplaces", "ponytail")
+	if err := os.MkdirAll(filepath.Join(artifact, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(artifact, "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"name":"ponytail","version":"4.8.2"}`
+	if err := os.WriteFile(filepath.Join(artifact, ".codex-plugin", "plugin.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hooks := "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"matcher\": \"startup|resume|clear|compact\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"node \\\"${CLAUDE_PLUGIN_ROOT}/hooks/ponytail-activate.js\\\"; exit 0\",\n            \"commandWindows\": \"if (Get-Command node -ErrorAction SilentlyContinue) { node \\\"$env:CLAUDE_PLUGIN_ROOT\\\\hooks\\\\ponytail-activate.js\\\" }\",\n            \"timeout\": 5,\n            \"statusMessage\": \"Loading ponytail mode...\"\n          }\n        ]\n      }\n    ],\n    \"UserPromptSubmit\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"node \\\"${CLAUDE_PLUGIN_ROOT}/hooks/ponytail-mode-tracker.js\\\"; exit 0\",\n            \"commandWindows\": \"if (Get-Command node -ErrorAction SilentlyContinue) { node \\\"$env:CLAUDE_PLUGIN_ROOT\\\\hooks\\\\ponytail-mode-tracker.js\\\" }\",\n            \"timeout\": 5,\n            \"statusMessage\": \"Tracking ponytail mode...\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+	if err := os.WriteFile(filepath.Join(artifact, "hooks", "claude-codex-hooks.json"), []byte(hooks), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Regression test for #1753 — Codex Desktop writes plugin-backed
 // `[[skills.config]]` entries without a `path` field, and the CLI's TOML
 // parser rejects them with `missing field path`. prepareCodexHome must drop
